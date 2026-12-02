@@ -1,4 +1,3 @@
-use crate::config::Configuration;
 use crate::sv2_connection::{StandardEitherFrame, StandardSv2Frame};
 use rand::distributions::{Alphanumeric, DistString};
 use roles_logic_sv2::{
@@ -31,12 +30,10 @@ impl SetupConnectionHandler {
         let vendor = String::new().try_into().expect("Internal error: this operation can not fail because empty string can always be converted into Inner");
         let hardware_version = String::new().try_into().expect("Internal error: this operation can not fail because empty string can always be converted into Inner");
         let firmware = String::new().try_into().expect("Internal error: this operation can not fail because empty string can always be converted into Inner");
-        let token = Configuration::token().expect("Checked at initialization");
-        let device_id = Alphanumeric.sample_string(&mut rand::thread_rng(), 16);
-        let device_id = format!("{device_id}::POOLED::{token}")
-            .to_string()
+        let device_id = Alphanumeric
+            .sample_string(&mut rand::thread_rng(), 16)
             .try_into()
-            .expect("Internal error: this operation can not fail because device_id string can always be converted into Inner");
+            .expect("The 16-byte device ID must fit in Str0255Owned");
         SetupConnectionOwned {
             protocol: Protocol::JobDeclarationProtocol,
             min_version: crate::jd_client::protocol::VERSION,

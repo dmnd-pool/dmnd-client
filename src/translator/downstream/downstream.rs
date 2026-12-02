@@ -1542,6 +1542,7 @@ mod tests {
 
     #[tokio::test]
     async fn pool_reconnect_preserves_authorized_miner_token() {
+        let _guard = crate::shared::user_identity::TOKEN_TEST_LOCK.lock().await;
         let token = Configuration::shared_token().unwrap();
         let bootstrap_token = Configuration::token().unwrap();
         // Restore process-wide configuration even if an assertion fails.
@@ -1551,12 +1552,9 @@ mod tests {
                 self.0.safe_lock(|token| *token = self.1.clone()).unwrap();
             }
         }
-        let _restore = RestoreToken(token.clone(), bootstrap_token.clone());
+        let _restore = RestoreToken(token.clone(), bootstrap_token);
         let setup = crate::minin_pool_connection::get_mining_setup_connection_msg(false);
-        assert!(setup
-            .device_id
-            .as_bytes()
-            .ends_with(bootstrap_token.as_bytes()));
+        assert_eq!(setup.device_id.as_bytes().len(), 16);
 
         let (downstream, mut updates) = token_update_test_downstream(true, token).await;
         assert!(downstream
@@ -1582,12 +1580,8 @@ mod tests {
 
         // A new pool transport and translator must both retain the selected miner.
         for _ in 0..2 {
-            let setup = crate::minin_pool_connection::get_mining_setup_connection_msg(false);
-            let identity = std::str::from_utf8(setup.device_id.as_bytes()).unwrap();
-            assert_eq!(
-                identity.split_once("::POOLED::").unwrap().1,
-                "reconnect-miner-token"
-            );
+            let identity = crate::shared::user_identity::pooled_user_identity();
+            assert_eq!(identity.as_bytes(), b"reconnect-miner-token");
             let token = Configuration::shared_token().unwrap();
             assert_eq!(
                 token.safe_lock(|t| t.clone()).unwrap(),
