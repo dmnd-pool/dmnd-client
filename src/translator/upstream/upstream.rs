@@ -27,7 +27,7 @@ use tracing::{error, info, warn};
 use super::task_manager::TaskManager;
 use crate::{
     proxy_state::{ProxyState, UpstreamType},
-    shared::utils::AbortOnDrop,
+    shared::{user_identity::pooled_user_identity, utils::AbortOnDrop},
     translator::{utils::submit_error_to_rejection_reason, BridgeWork},
 };
 use bitcoin::BlockHash;
@@ -179,7 +179,7 @@ impl Upstream {
             .map_err(|_e| Error::TranslatorUpstreamMutexPoisoned)??;
         let open_channel = MiningOwned::OpenExtendedMiningChannel(OpenExtendedMiningChannelOwned {
             request_id: 0, // TODO
-            user_identity: crate::USER_IDENTIFIER.clone(),
+            user_identity: pooled_user_identity(),
             nominal_hash_rate,
             max_target: u256_max(),
             min_extranonce_size: crate::MIN_EXTRANONCE2_SIZE,
@@ -766,14 +766,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn open_channel_reuses_process_user_identifier() {
+    async fn open_channel_sends_only_the_mining_token() {
+        let _guard = crate::shared::user_identity::TOKEN_TEST_LOCK.lock().await;
         let upstream = test_upstream().await;
         let (sender, mut receiver) = mpsc::channel(1);
         upstream.safe_lock(|state| state.sender = sender).unwrap();
-        let expected = crate::USER_IDENTIFIER.as_bytes();
-        assert!(expected.starts_with(b"ABC"));
-        assert_eq!(expected.len(), 35);
-        assert!(expected[3..].iter().all(u8::is_ascii_hexdigit));
+        let expected = crate::Configuration::token().unwrap();
 
         for _ in 0..2 {
             Upstream::connect(upstream.clone()).await.unwrap();
@@ -781,7 +779,7 @@ mod tests {
             else {
                 panic!("expected a mining channel request");
             };
-            assert_eq!(request.user_identity.as_bytes(), expected);
+            assert_eq!(request.user_identity.as_bytes(), expected.as_bytes());
         }
     }
 

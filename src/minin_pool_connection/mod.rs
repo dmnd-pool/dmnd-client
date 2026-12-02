@@ -21,9 +21,7 @@ use tokio::sync::{
 };
 use tracing::{error, info};
 
-use crate::{
-    config::Configuration, proxy_state::ProxyState, shared::utils::AbortOnDrop, PoolState,
-};
+use crate::{proxy_state::ProxyState, shared::utils::AbortOnDrop, PoolState};
 use task_manager::TaskManager;
 
 pub type Message = PoolExtMessagesOwned;
@@ -267,12 +265,10 @@ pub fn get_mining_setup_connection_msg(work_selection: bool) -> SetupConnectionO
         false => 0b0000_0000_0000_0000_0000_0000_0000_0100,
         true => 0b0000_0000_0000_0000_0000_0000_0000_0110,
     };
-    let token = Configuration::token().expect("Checked at initialization");
-    let device_id = Alphanumeric.sample_string(&mut rand::thread_rng(), 16);
-    let device_id = format!("{device_id}::POOLED::{token}")
-        .to_string()
+    let device_id = Alphanumeric
+        .sample_string(&mut rand::thread_rng(), 16)
         .try_into()
-        .expect("Internal error: this operation can not fail because an device_id can always be converted into Inner");
+        .expect("The 16-byte device ID must fit in Str0255Owned");
     SetupConnectionOwned {
         protocol: Protocol::MiningProtocol,
         min_version: 2,

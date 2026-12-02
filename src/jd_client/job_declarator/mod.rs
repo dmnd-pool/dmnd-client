@@ -39,7 +39,7 @@ use setup_connection::SetupConnectionHandler;
 
 use crate::{
     proxy_state::{JdState, PoolState, ProxyState},
-    shared::utils::AbortOnDrop,
+    shared::{user_identity::pooled_user_identity, utils::AbortOnDrop},
 };
 
 use super::{error::Error, mining_downstream::DownstreamJob, mining_upstream::Upstream};
@@ -593,7 +593,7 @@ impl JobDeclarator {
                 };
             let message =
                 JobDeclarationOwned::AllocateMiningJobToken(AllocateMiningJobTokenOwned {
-                    user_identifier: crate::USER_IDENTIFIER.clone(),
+                    user_identifier: pooled_user_identity(),
                     request_id,
                 });
 
@@ -771,7 +771,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn token_requests_reuse_process_user_identifier() {
+    async fn token_requests_send_only_the_mining_token() {
+        let _guard = crate::shared::user_identity::TOKEN_TEST_LOCK.lock().await;
         let (sender, mut receiver) = tokio::sync::mpsc::channel(2);
         let (mining_sender, _mining_receiver) = tokio::sync::mpsc::channel(1);
         let up = Upstream::new(crate::MIN_EXTRANONCE_SIZE, mining_sender)
@@ -791,7 +792,7 @@ mod tests {
         }));
 
         JobDeclarator::allocate_tokens(&declarator, 2).await;
-        let expected = crate::USER_IDENTIFIER.as_bytes();
+        let expected = crate::Configuration::token().unwrap();
         for _ in 0..2 {
             let frame: StdFrame = receiver.recv().await.unwrap().try_into().unwrap();
             let mut encoded = vec![0; frame.encoded_length()];
@@ -802,7 +803,7 @@ mod tests {
             let JobDeclaration::AllocateMiningJobToken(request) = message else {
                 panic!("expected a token allocation request");
             };
-            assert_eq!(request.user_identifier.as_bytes(), expected);
+            assert_eq!(request.user_identifier.as_bytes(), expected.as_bytes());
         }
     }
 }

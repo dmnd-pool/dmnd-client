@@ -21,7 +21,7 @@ use tracing::{error, info};
 
 use crate::{
     minin_pool_connection::{self, get_mining_setup_connection_msg, mining_setup_connection},
-    shared::utils::AbortOnDrop,
+    shared::{user_identity::pooled_user_identity, utils::AbortOnDrop},
 };
 
 /// Router handles connection to Multiple upstreams.
@@ -449,7 +449,7 @@ fn open_channel() -> MiningOwned {
             request_id: 0,
             max_target: crate::shared::utils::maximum_channel_target(),
             min_extranonce_size: 8,
-            user_identity: crate::USER_IDENTIFIER.clone(),
+            user_identity: pooled_user_identity(),
             nominal_hash_rate: 0.0,
         },
     )
