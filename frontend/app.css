@@ -1012,8 +1012,12 @@ svg {
   flex-direction: column;
 }
 .block-card,
-.templates-card {
+.templates-card,
+.rule-card {
   padding: 0.85rem 1.1rem 1rem;
+}
+.rule-card {
+  margin-bottom: 0.75rem;
 }
 
 .templates-card .tplx-controls {
@@ -1227,7 +1231,9 @@ svg {
 
 .auto-declare {
   display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
   gap: 0.5rem;
+  margin-top: 0.6rem;
 }
 .auto-declare-option {
   display: grid;
@@ -1246,12 +1252,19 @@ svg {
   background: var(--accent);
 }
 .auto-declare-option.is-chosen {
-  border-color: color-mix(in srgb, var(--primary) 55%, var(--border));
-  background: color-mix(in srgb, var(--primary) 6%, transparent);
+  border-color: var(--foreground);
+  background: var(--accent);
 }
 .auto-declare-option input {
   margin-top: 0.15rem;
-  accent-color: var(--primary);
+  accent-color: var(--foreground);
+}
+.auto-declare-option.is-disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+.auto-declare-option.is-disabled:hover {
+  background: transparent;
 }
 .auto-declare-copy {
   display: grid;
@@ -1266,6 +1279,7 @@ svg {
   line-height: 1.5;
 }
 .auto-declare-pick {
+  grid-column: 1 / -1;
   margin: 0.25rem 0 0;
   color: var(--muted-foreground);
   font-size: 0.8125rem;

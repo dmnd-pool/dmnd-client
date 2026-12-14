@@ -267,8 +267,7 @@ impl JobDeclarator {
                 }
             }
         }
-        crate::block_templates::template_received(&template, &tx_list);
-        drop(tx_list);
+        crate::block_templates::template_received(&template, tx_list);
 
         let missing_txids = missing_prioritized_txids(&prioritized_txids, &template_txids);
         for tx in missing_txids {
@@ -667,6 +666,7 @@ fn missing_prioritized_txids(
 ) -> Vec<Txid> {
     prioritized_txids
         .difference(template_txids)
+        .filter(|txid| !crate::declaration_policy::is_held_back(txid))
         .copied()
         .collect()
 }
@@ -768,6 +768,20 @@ mod tests {
         let template = HashSet::from([a, c]);
 
         assert_eq!(missing_prioritized_txids(&prioritized, &template), vec![b]);
+    }
+
+    // The next declaration policy round releases a prioritised transaction that it holds back.
+    #[tokio::test]
+    async fn held_back_txids_are_not_reported_missing() {
+        let _guard = crate::declaration_policy::clear_for_tests().await;
+        let (held, missing) = (txid(4), txid(5));
+        crate::declaration_policy::record_hold(held);
+        let prioritized = HashSet::from([held, missing]);
+
+        assert_eq!(
+            missing_prioritized_txids(&prioritized, &HashSet::new()),
+            vec![missing]
+        );
     }
 
     #[tokio::test]

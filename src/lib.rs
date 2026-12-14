@@ -32,6 +32,7 @@ mod auto_update;
 mod config;
 mod dashboard;
 mod debug_timing;
+mod declaration_policy;
 mod ingress;
 pub use config::Configuration;
 mod block_templates;
@@ -211,6 +212,7 @@ async fn start_internal() {
     let epsilon = Duration::from_millis(30_000);
     let best_upstream = router.select_pool_connect().await;
     initialize_proxy(&mut router, best_upstream, epsilon).await;
+    declaration_policy::release_node_changes_at_shutdown().await;
     info!("exiting");
     tokio::time::sleep(tokio::time::Duration::from_secs(10)).await;
 }

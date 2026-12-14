@@ -62,7 +62,7 @@ The Template Provider listens on port **8336** by default — you'll need that i
 
 ### Dashboard
 
-The client serves a local dashboard at `http://127.0.0.1:3001` (set the port with `--api-server-port`). It shows pool and miner status and the block templates sv2-tp is offering, and lets you ask bitcoind to prioritise a transaction. It opens in a browser on start; set `HEADFUL=false` to stop that.
+The client serves a local dashboard at `http://127.0.0.1:3001` (set the port with `--api-server-port`). It shows pool and miner status and the block templates sv2-tp is offering, and lets you ask bitcoind to prioritise a transaction. In its **Template rule** card, above the block templates, you choose in advance which transactions your node puts in its templates (see [Auto declare policy](#auto-declare-policy)). The client then declares every new template automatically, so you do not pick a template each time. Click a template to see its transactions and the strictest rule that it follows. It opens in a browser on start; set `HEADFUL=false` to stop that.
 
 Use the sidebar to open the **mempool.space accelerations** or **RSK merge mining** page. Both need the client's `API_TX_TOKEN`.
 
@@ -295,7 +295,7 @@ Log in with the credentials you used during registration.
 
 The DMND Client can expose an API endpoint that asks your Bitcoin Core node to prioritize a transaction for block template selection (via the `prioritisetransaction` RPC).
 
-> **Priority ownership:** A transaction must be either manually prioritized through this API or accelerated by mempool.space, never both. Do not manually prioritize a txid while it is present in the mempool.space accelerator feed. The client assumes these sources are mutually exclusive; overlapping them can cause incorrect fee-delta restoration.
+> **Priority ownership:** Do not manually prioritize a txid while it is present in the mempool.space accelerator feed. If a txid has a fee delta from both sources, a restore takes out both fee deltas, but it does not take out a change that you made to that txid with `bitcoin-cli`.
 
 There is no global fee-delta setting. Manual fee deltas are supplied per API request, while mempool.space fee deltas come from the accelerator feed.
 
@@ -311,7 +311,7 @@ The feature is enabled **only when all** of the following are configured:
 Background transaction prioritization runs in production and local mode. It remains disabled in
 staging and testnet3 mode.
 
-> **Startup reset:** Whenever all four settings are configured, the client resets every non-zero fee delta currently reported by Bitcoin Core to zero at startup. This reset runs in every environment, including staging, testnet3, and local.
+> **Startup reset:** Whenever all four settings are configured, the client resets every non-zero fee delta currently reported by Bitcoin Core to zero at startup. This reset runs in every environment, including staging, testnet3, and local. If this reset fails, the [Auto declare](#auto-declare-policy) task finishes it after your node has loaded its mempool.
 
 > **Security:**
 > - The tx API (default port **3001**) should never be exposed to the public internet. Bind it to localhost or protect it behind your own gateway.
@@ -342,7 +342,7 @@ api_tx_token = "<api-token>"
 
 Prioritize a transaction by txid and fee delta:
 
-The `<fee-delta>` value is a signed virtual fee adjustment in satoshis. It affects template selection on your node but does not spend funds.
+The `<fee-delta>` value is a signed virtual fee adjustment in satoshis. It affects template selection on your node but does not spend funds. The client refuses a request that makes the total of the fee deltas that you set with this API for the transaction 10,500,000 BTC or more, positive or negative. A larger value could hide an [Auto declare](#auto-declare-policy) hold-back.
 
 ```
 curl -X POST \
@@ -366,7 +366,7 @@ curl \
   "http://127.0.0.1:3001/api/tx/prioritized"
 ```
 
-The response is the result of Bitcoin Core's `getprioritisedtransactions`, divided by ownership. Transactions absent from both local ownership stores are reported as `unknown`. Each category is keyed by txid; `modified_fee` is present only for transactions currently in the mempool:
+The response is the result of Bitcoin Core's `getprioritisedtransactions`, divided by ownership. Transactions that the [Auto declare policy](#auto-declare-policy) holds back, and that are in neither of these stores, are reported as `declaration_policy`. Transactions absent from all of these are reported as `unknown`. Each category is keyed by txid; `modified_fee` is present only for transactions currently in the mempool:
 
 ```json
 {
@@ -381,6 +381,7 @@ The response is the result of Bitcoin Core's `getprioritisedtransactions`, divid
       }
     },
     "manually_prioritized": {},
+    "declaration_policy": {},
     "unknown": {}
   }
 }
@@ -389,6 +390,58 @@ The response is the result of Bitcoin Core's `getprioritisedtransactions`, divid
 The API server port defaults to **3001** and can be changed with `--api-server-port`, `api_server_port`, or `API_SERVER_PORT`.
 
 If the prioritization configuration is incomplete, these endpoints are disabled: the client logs that transaction prioritization is not enabled and the endpoints return `503 Service Unavailable`.
+
+### Auto declare policy
+
+The **Auto declare** policy sets which transactions your node puts in the templates that it builds. sv2-tp builds every template from your node, so the client applies the policy in your node with `prioritisetransaction`. A **hold-back** is a fee delta of −21,000,000 BTC (in satoshis). Your node then does not put the transaction, or a transaction that spends it, in a template.
+
+This fee delta is virtual. It changes only the choice of your node. No funds move, and other nodes do not see it.
+
+| Policy | API value | What your node does |
+|---|---|---|
+| Highest fees (default) | `highest_fees` | Bitcoin Core chooses: the highest fee rate first. The client changes nothing. |
+| No inscriptions | `no_inscriptions` | Holds back transactions that have an ordinals inscription in a tapscript. A tapscript is the script that a taproot input runs when it spends with a script, as ord reads it. |
+| No data | `no_data` | Holds back transactions that have an inscription, an OP_RETURN output or a bare multisig output. |
+
+Set the policy in the dashboard or with the API (see below). The client always starts with Highest fees. It does not keep a change after a restart.
+
+The policies other than Highest fees need the four settings in the table above (`RPC_URL`, `RPC_USER`, `RPC_PWD` and `API_TX_TOKEN`). Without them, the client accepts only Highest fees. The policies never hold back a transaction that you or mempool.space prioritised with a positive fee delta. A positive fee delta that you set with `bitcoin-cli` is also a prioritisation. The policies also never hold back the unconfirmed parents of a prioritised transaction, because your node puts a transaction in a block only together with its parents (child pays for parent). The policies hold back only a transaction that has no fee delta in your node. The client changes only the fee deltas that it applied itself. It does not change a fee delta that you set with the API or with `bitcoin-cli` after the start, except when it finishes the reset at start (see "Things to know").
+
+Do not take out a hold-back with `bitcoin-cli`. If the transaction also has a fee delta that you set with `bitcoin-cli`, the client does not see that the hold-back is gone. When it releases the hold-back, it then adds +21,000,000 BTC to the fee delta of the transaction. To get a held-back transaction into your blocks, prioritise it.
+
+The client applies a policy with a background task:
+
+1. With a policy other than Highest fees, the task reads the fee deltas of your node every 30 s. It also runs at once when you change the policy, and when you or mempool.space prioritise a transaction.
+2. The task gets the next block of your node (`getblocktemplate`) and holds back each transaction that breaks the policy. It does this again after 6 s, until the next block of your node follows the policy.
+3. The task removes a hold-back when the policy does not need it, when the transaction leaves the mempool, or when you or mempool.space prioritise the transaction or a transaction that spends it. When you change the policy, the task keeps the hold-backs that the new policy also needs.
+4. The task waits 10 s after each new block. This prevents extra load on your node while it builds the first template for the block.
+5. When your node starts, it loads `mempool.dat` and the fee deltas in that file. The task changes nothing until your node has loaded that file.
+
+> **When the change shows:** In the same block, sv2-tp sends a new template only when the real fees go up by `-sv2feedelta`. The policies other than Highest fees lower the real fees. Thus the change usually shows in the templates from the next block. After you set one of these policies, the dashboard shows a notification that the policy starts at the next block.
+
+> **Things to know:**
+> - The policies other than Highest fees put fewer fees in your templates. A block that you find pays less.
+> - The client declares every template that sv2-tp sends. A transaction that arrives between two task runs can be in a template. The task holds it back in its next run, but the template stays in use until sv2-tp sends a new one. In the same block, sv2-tp does that only when the real fees go up by `-sv2feedelta`, which can take most of the block.
+> - The task checks only the transactions in the next block of your node. When your mempool has more than one block of transactions and a new block arrives, sv2-tp puts the transactions that did not fit in the last block into the first template for the new block. The task has not checked them yet, so this template can break the policy. The task holds them back in its first run after the 10 s wait, but this template also stays in use until sv2-tp sends a new one. The block size that sv2-tp uses can also be a little different from that of `getblocktemplate`, so a transaction at the end of a template can get in without a check.
+> - The task adds work for your node every 6 to 30 s: a `getblocktemplate` call, and a `getmempoolancestors` call for each prioritised transaction.
+> - When the mempool of your node is full, your node removes held-back transactions first.
+> - When bitcoind restarts, it does not load held-back transactions, or the transactions that spend them, back into its mempool, because the fee of a held-back transaction with its hold-back is below the minimum relay fee. The client then removes their hold-backs. These transactions come back only when a peer or a wallet sends them again.
+> - Bitcoin Core 29 and later does not accept a fee delta for a transaction that has a dust output (ephemeral dust). The policies cannot hold back such a transaction. While one of them breaks the policy, the task runs every 30 s.
+> - Bitcoin Core compares a replacement (RBF) with the fee and the fee delta of the transaction that it replaces. Thus your node accepts a replacement of a held-back transaction that pays a very small fee, and removes the held-back transaction from its mempool.
+> - Bitcoin Core keeps fee deltas after a restart (`mempool.dat`). The client removes its own fee deltas when it stops normally, and it resets all fee deltas when it starts. The reset at start can fail, or it can run before your node has loaded `mempool.dat`, for example when your node and the client start at the same time. Then, after your node has loaded that file, the task finishes the reset one time: it sets each fee delta back to the sum of the fee deltas that you and mempool.space applied with the client in this run. In this case only, the client cannot tell the fee deltas in `mempool.dat` from a fee delta that you set with `bitcoin-cli` before the task finishes the reset, so it also resets yours.
+> - Bitcoin Core writes `mempool.dat` only when it stops normally. If bitcoind crashes while the client runs, it loads the file of its last normal stop. That file can bring back hold-backs that the client removed after that stop. The client cannot tell these hold-backs from a fee delta that you set with `bitcoin-cli`, so it keeps them. Restart the client to reset them.
+
+To set the policy through the API (`highest_fees` needs no bitcoind RPC; the other policies return `503 Service Unavailable` without it):
+
+```
+curl -X POST \
+  -H "Authorization: Bearer <api-token>" \
+  -H "Content-Type: application/json" \
+  -d '{"policy": "no_inscriptions"}' \
+  "http://127.0.0.1:3001/api/declaration-policy"
+```
+
+`GET /api/templates/recent` reports the policy in `policy`. Each template has `followed_policy`: the strictest policy that all the transactions of the template follow. It is `null` until the client has checked the template.
 
 ## 8. Troubleshooting
 

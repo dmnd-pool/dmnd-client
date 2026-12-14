@@ -8,6 +8,8 @@ use std::{
 use bitcoin::{Transaction, Txid};
 use roles_logic_sv2::template_distribution_sv2::NewTemplateOwned;
 
+use crate::declaration_policy::DeclarationPolicy;
+
 /// One transaction in the node's template.
 #[derive(Debug, Clone)]
 pub struct TemplateTx {
@@ -33,45 +35,12 @@ pub struct TemplateSnapshot {
     pub transactions: Vec<TemplateTx>,
     pub total_weight: u64,
     pub received_at: u64,
-}
-
-/// How the candidate to declare gets chosen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DeclarationPolicy {
-    #[default]
-    HighestFees,
-    BlockWeight,
-}
-
-impl DeclarationPolicy {
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "highest_fees" => Some(Self::HighestFees),
-            "block_weight" => Some(Self::BlockWeight),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::HighestFees => "highest_fees",
-            Self::BlockWeight => "block_weight",
-        }
-    }
-
-    /// Rank a candidate; the highest score wins.
-    fn score(self, snapshot: &TemplateSnapshot) -> u128 {
-        match self {
-            Self::HighestFees => u128::from(snapshot.total_fees_sat.unwrap_or(0)),
-            Self::BlockWeight => u128::from(snapshot.total_weight),
-        }
-    }
+    /// The strictest Auto declare policy that the template follows; `None` until checked.
+    pub followed_policy: Option<DeclarationPolicy>,
 }
 
 /// How many candidates to keep for the current tip.
 pub const CANDIDATE_LIMIT: usize = 3;
-
-static POLICY: OnceLock<RwLock<DeclarationPolicy>> = OnceLock::new();
 
 struct Pending {
     sent_at: Instant,
@@ -90,34 +59,12 @@ fn state() -> &'static RwLock<TemplateState> {
     STATE.get_or_init(|| RwLock::new(TemplateState::default()))
 }
 
-/// The policy in use.
-fn policy_slot() -> &'static RwLock<DeclarationPolicy> {
-    POLICY.get_or_init(|| {
-        let configured = std::env::var("DECLARATION_POLICY")
-            .ok()
-            .and_then(|value| DeclarationPolicy::parse(&value));
-        RwLock::new(configured.unwrap_or_default())
-    })
-}
-
 /// The declaration the pool has accepted, if any.
 pub fn active_declaration() -> Option<u64> {
     state()
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .active
-}
-
-pub fn declaration_policy() -> DeclarationPolicy {
-    *policy_slot()
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-pub fn set_declaration_policy(policy: DeclarationPolicy) {
-    *policy_slot()
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = policy;
 }
 
 pub fn unix_now() -> u64 {
@@ -188,15 +135,27 @@ fn price_from_template(transactions: &[Transaction]) -> HashMap<Txid, u64> {
 }
 
 /// Record a template as the newest candidate.
-pub fn template_received(template: &NewTemplateOwned, transactions: &[Transaction]) {
+pub fn template_received(template: &NewTemplateOwned, transactions: Vec<Transaction>) {
     record_template(
         template.template_id,
         template.future_template,
         template.version,
         template.coinbase_tx_value_remaining,
         template.coinbase_prefix.as_bytes(),
-        transactions,
+        &transactions,
     );
+    // The check reads every witness, so it runs off the declaration path.
+    let template_id = template.template_id;
+    tokio::task::spawn_blocking(move || {
+        let policy = DeclarationPolicy::strictest_followed_by(&transactions);
+        let mut state = state()
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut held = state.candidates.iter_mut();
+        if let Some(snapshot) = held.find(|snapshot| snapshot.template_id == template_id) {
+            snapshot.followed_policy = Some(policy);
+        }
+    });
 }
 
 fn record_template(
@@ -239,6 +198,7 @@ fn record_template(
         transactions,
         total_weight,
         received_at: unix_now(),
+        followed_policy: None,
     };
 
     let mut state = state()
@@ -297,25 +257,13 @@ pub fn clear_history_for_tests() {
     crate::api::stats::clear_declaration_latency_for_tests();
 }
 
-/// Which candidate `policy` would declare, if any are held.
-pub fn policy_pick(policy: DeclarationPolicy) -> Option<u64> {
-    let state = state()
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    state
-        .candidates
-        .iter()
-        .rev()
-        .max_by_key(|snapshot| policy.score(snapshot))
-        .map(|snapshot| snapshot.template_id)
-}
-
 /// Drop all candidates and pending entries whose template differs from `template_id`,
 /// and clear the active template if it no longer matches.
 ///
 /// This is called when a new best tip arrives so stale templates from the previous tip are not
 /// accidentally declared.
 pub fn clear_for_new_tip(template_id: u64) {
+    crate::declaration_policy::new_tip_seen();
     let mut state = state()
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -469,50 +417,6 @@ mod tests {
     }
 
     #[test]
-    fn policies_rank_candidates() {
-        let _guard = TEST_HISTORY_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        clear_history_for_tests();
-
-        let prefix = [0x03, 0x77, 0xaa, 0x0e];
-        let subsidy = block_subsidy_sat(961_143);
-
-        // Large witness makes its template the heaviest.
-        let mut heavy = tx(4);
-        heavy.input[0].witness.push([0u8; 400]);
-
-        // Oldest: least fees.
-        record_template(1, true, 0, subsidy + 1_000, &prefix, &[tx(1), tx(2), tx(3)]);
-        // Fullest block, but not the richest.
-        record_template(
-            2,
-            false,
-            0,
-            subsidy + 2_000,
-            &prefix,
-            &[heavy, tx(5), tx(7)],
-        );
-        // Newest: richest, on one small transaction.
-        record_template(3, false, 0, subsidy + 9_000, &prefix, &[tx(6)]);
-
-        assert_eq!(policy_pick(DeclarationPolicy::HighestFees), Some(3));
-        assert_eq!(policy_pick(DeclarationPolicy::BlockWeight), Some(2));
-
-        // Wire-name round trip.
-        for policy in [
-            DeclarationPolicy::HighestFees,
-            DeclarationPolicy::BlockWeight,
-        ] {
-            assert_eq!(DeclarationPolicy::parse(policy.as_str()), Some(policy));
-        }
-        assert_eq!(DeclarationPolicy::parse("nonsense"), None);
-        assert_eq!(DeclarationPolicy::parse("manual"), None);
-        assert_eq!(DeclarationPolicy::parse("best_fee_rate"), None);
-        assert_eq!(DeclarationPolicy::parse("most_transactions"), None);
-    }
-
-    #[test]
     fn the_tip_moving_keeps_only_the_template_it_names() {
         let _guard = TEST_HISTORY_LOCK
             .lock()
@@ -532,7 +436,6 @@ mod tests {
             recent().iter().map(|s| s.template_id).collect::<Vec<_>>(),
             vec![21]
         );
-        assert_eq!(policy_pick(DeclarationPolicy::HighestFees), Some(21));
         assert_eq!(active_declaration(), None, "20 belonged to the old tip");
 
         declaration_sent(20);

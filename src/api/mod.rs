@@ -33,7 +33,7 @@ const MEMPOOL_SPACE_API_BASE_URL: &str = "https://mempool.space/api";
 const PRIORITIZED_TRANSACTIONS_POLL_INTERVAL: Duration = Duration::from_secs(60);
 const BAD_TRANSACTIONS_CLEAR_INTERVAL: Duration = Duration::from_secs(3 * 60 * 60);
 pub(crate) static START_TX_PRIO: AtomicBool = AtomicBool::new(true);
-static PRIORITIZED_TRANSACTIONS_POLL_LOCK: LazyLock<Arc<tokio::sync::Mutex<()>>> =
+pub(crate) static PRIORITIZED_TRANSACTIONS_POLL_LOCK: LazyLock<Arc<tokio::sync::Mutex<()>>> =
     LazyLock::new(|| Arc::new(tokio::sync::Mutex::new(())));
 
 const NODE_PRIORITIZED_VIEW_MAX_AGE: Duration = Duration::from_secs(30);
@@ -89,7 +89,7 @@ pub(crate) async fn reset_node_fee_deltas_at_startup() -> bool {
         Err(error) => {
             error!(
                 %error,
-                "failed to reset bitcoind fee deltas at startup; transaction prioritization is disabled"
+                "failed to reset bitcoind fee deltas at startup; the declaration policy task finishes the reset after bitcoind has loaded its mempool"
             );
             false
         }
@@ -97,38 +97,21 @@ pub(crate) async fn reset_node_fee_deltas_at_startup() -> bool {
 }
 
 async fn reset_node_fee_deltas(rpc: &BitcoindRpc) -> Result<usize, BitcoindRpcError> {
-    let transactions = rpc.get_prioritised_transactions().await?;
-    let mut reset_count = 0;
+    let mempool_loaded = rpc.mempool_loaded().await.unwrap_or(false);
+    let fee_deltas: Vec<(Txid, i64)> = rpc
+        .get_prioritised_transactions()
+        .await?
+        .into_values()
+        .filter(|transaction| transaction.fee_delta != 0)
+        .map(|transaction| (transaction.txid, transaction.fee_delta))
+        .collect();
+    rpc.prioritise_transactions(&bitcoin_rpc::reset_adjustments(&fee_deltas))
+        .await?;
 
-    for transaction in transactions.into_values() {
-        if transaction.fee_delta == 0 {
-            continue;
-        }
-
-        // `i64::MIN` has no positive `i64` counterpart, so reverse it in two
-        // adjustments rather than overflowing while negating it.
-        let adjustments = transaction
-            .fee_delta
-            .checked_neg()
-            .map_or_else(|| vec![i64::MAX, 1], |adjustment| vec![adjustment]);
-        let mut reset_succeeded = true;
-        for adjustment in adjustments {
-            if let Err(e) = rpc
-                .prioritise_transaction(&transaction.txid, adjustment)
-                .await
-            {
-                error!(%transaction.txid, %e, "failed to reset bitcoind fee delta");
-                reset_succeeded = false;
-                break;
-            }
-        }
-        if !reset_succeeded {
-            continue;
-        }
-        reset_count += 1;
+    if mempool_loaded {
+        crate::declaration_policy::startup_reset_saw_every_fee_delta();
     }
-
-    Ok(reset_count)
+    Ok(fee_deltas.len())
 }
 
 pub(crate) async fn start(
@@ -139,6 +122,15 @@ pub(crate) async fn start(
     let api_tx_token = Configuration::api_tx_token();
     let prioritizing_txs = Configuration::bitcoind_rpc_config().map(|config| PrioritizingTxs {
         rpc: Arc::new(BitcoindRpc::new(config.url, config.user, config.pwd)),
+    });
+    // The declaration policy works on every network, so it does not wait for START_TX_PRIO.
+    let _declaration_policy_task = prioritizing_txs.as_ref().map(|config| {
+        crate::shared::utils::AbortOnDrop::from(tokio::spawn(
+            crate::declaration_policy::keep_node_on_policy(
+                Arc::clone(&config.rpc),
+                Arc::clone(&PRIORITIZED_TRANSACTIONS_POLL_LOCK),
+            ),
+        ))
     });
     let mut _tx_prio_tasks = None;
     if START_TX_PRIO.load(Ordering::Relaxed) {
@@ -270,6 +262,24 @@ async fn poll_node_prioritized_transactions(
     }
 }
 
+/// Copies the node fee delta into the store of its source, for example after a change with
+/// `bitcoin-cli`. The node total is the part of that source only when no other part is in it: no
+/// part of the other source, and no declaration policy hold.
+fn copy_node_fee_delta(
+    stores: [&crate::prioritized_transactions::TransactionStore<i64>; 2],
+    transaction: &PrioTx,
+) {
+    let mut sources = stores
+        .into_iter()
+        .filter(|store| store.get(&transaction.txid).is_some());
+    let (Some(source), None) = (sources.next(), sources.next()) else {
+        return;
+    };
+    if !crate::declaration_policy::may_contain_hold(&transaction.txid, transaction.fee_delta) {
+        source.update_existing(&transaction.txid, transaction.fee_delta);
+    }
+}
+
 async fn reconcile_node_prioritized_transactions(
     rpc: &BitcoindRpc,
     client: &reqwest::Client,
@@ -303,8 +313,10 @@ async fn reconcile_node_prioritized_transactions(
             continue;
         }
 
-        manually_prioritized.update_existing(&transaction.txid, transaction.fee_delta);
-        mempool_space_accelerated.update_existing(&transaction.txid, transaction.fee_delta);
+        copy_node_fee_delta(
+            [manually_prioritized, mempool_space_accelerated],
+            &transaction,
+        );
 
         if transaction.fee_delta <= 0 || transaction.in_mempool {
             continue;
@@ -407,6 +419,7 @@ async fn poll_mempool_space_accelerations(
                                 .record(*txid, *fee_delta);
                             // The fee delta changed, so the cache is no longer valid. Clear it so that the next API request will fetch a fresh view from the node.
                             set_node_prioritized_view(None);
+                            crate::declaration_policy::wake();
                         }
                     }
                     if !cached_txids.contains_key(txid) {
@@ -558,8 +571,9 @@ async fn fetch_mempool_space_transaction_from(
 #[cfg(test)]
 mod tests {
     use super::{
-        fetch_mempool_space_transaction_from, reconcile_node_prioritized_transactions,
-        reset_node_fee_deltas, BitcoindRpc, FetchMempoolSpaceTransactionError,
+        copy_node_fee_delta, fetch_mempool_space_transaction_from,
+        reconcile_node_prioritized_transactions, reset_node_fee_deltas, BitcoindRpc,
+        FetchMempoolSpaceTransactionError, PrioTx,
     };
     use axum::{
         extract::{Path, State},
@@ -656,6 +670,7 @@ mod tests {
     struct ResetFeeDeltasServerState {
         fee_deltas: Arc<Mutex<HashMap<Txid, i64>>>,
         requests: UnboundedSender<Value>,
+        mempool_loaded: bool,
     }
 
     async fn reset_fee_deltas_bitcoind(
@@ -667,6 +682,24 @@ mod tests {
             .send(body.clone())
             .expect("test should receive bitcoind request");
 
+        match body {
+            Value::Array(calls) => {
+                let answers = calls
+                    .iter()
+                    .map(|call| reset_fee_deltas_call(&state, call).1);
+                (StatusCode::OK, Json(answers.collect()))
+            }
+            call => {
+                let (status, answer) = reset_fee_deltas_call(&state, &call);
+                (status, Json(answer))
+            }
+        }
+    }
+
+    fn reset_fee_deltas_call(
+        state: &ResetFeeDeltasServerState,
+        body: &Value,
+    ) -> (StatusCode, Value) {
         match body.get("method").and_then(Value::as_str) {
             Some("getprioritisedtransactions") => {
                 let transactions = state
@@ -686,11 +719,11 @@ mod tests {
                     .collect::<serde_json::Map<_, _>>();
                 (
                     StatusCode::OK,
-                    Json(json!({
+                    json!({
                         "result": transactions,
                         "error": null,
                         "id": "dmnd-client"
-                    })),
+                    }),
                 )
             }
             Some("prioritisetransaction") => {
@@ -719,29 +752,83 @@ mod tests {
                 }
                 (
                     StatusCode::OK,
-                    Json(json!({
+                    json!({
                         "result": true,
                         "error": null,
                         "id": "dmnd-client"
-                    })),
+                    }),
                 )
             }
+            Some("getmempoolinfo") => (
+                StatusCode::OK,
+                json!({
+                    "result": { "loaded": state.mempool_loaded },
+                    "error": null,
+                    "id": "dmnd-client"
+                }),
+            ),
             _ => (
                 StatusCode::BAD_REQUEST,
-                Json(json!({
+                json!({
                     "result": null,
                     "error": {
                         "code": -32601,
                         "message": "unknown method"
                     },
                     "id": "dmnd-client"
-                })),
+                }),
             ),
         }
     }
 
+    // The reset at start sees every fee delta only on a node that has loaded mempool.dat. On a node
+    // that still loads it, the policy task must finish the reset later.
+    #[tokio::test]
+    async fn startup_reset_is_done_only_on_a_loaded_node() {
+        for mempool_loaded in [false, true] {
+            startup_reset_on_a_node(mempool_loaded).await;
+        }
+    }
+
+    async fn startup_reset_on_a_node(mempool_loaded: bool) {
+        let _held = crate::declaration_policy::clear_for_tests().await;
+        let (requests, _received_requests) = unbounded_channel();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("test server should bind");
+        let address = listener.local_addr().expect("test server local address");
+        let app = Router::new()
+            .route("/", post(reset_fee_deltas_bitcoind))
+            .with_state(ResetFeeDeltasServerState {
+                fee_deltas: Arc::new(Mutex::new(HashMap::new())),
+                requests,
+                mempool_loaded,
+            });
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("test server should run");
+        });
+        let rpc = BitcoindRpc::new(
+            format!("http://{address}"),
+            "user".to_string(),
+            "password".to_string(),
+        );
+
+        reset_node_fee_deltas(&rpc)
+            .await
+            .expect("fee deltas should be reset");
+        assert_eq!(
+            crate::declaration_policy::leftovers_pending(),
+            !mempool_loaded
+        );
+
+        server.abort();
+    }
+
     #[tokio::test]
     async fn startup_reset_reverses_every_node_fee_delta_and_is_idempotent() {
+        let _held = crate::declaration_policy::clear_for_tests().await;
         let positive_txid = "0000000000000000000000000000000000000000000000000000000000000001"
             .parse::<Txid>()
             .expect("valid txid");
@@ -766,6 +853,7 @@ mod tests {
             .with_state(ResetFeeDeltasServerState {
                 fee_deltas: Arc::clone(&fee_deltas),
                 requests,
+                mempool_loaded: true,
             });
         let server = tokio::spawn(async move {
             axum::serve(listener, app)
@@ -789,19 +877,20 @@ mod tests {
             .expect("fee delta mutex should not be poisoned")
             .is_empty());
 
-        assert_eq!(
-            received_requests
-                .recv()
-                .await
-                .expect("getprioritisedtransactions request")["method"],
-            "getprioritisedtransactions"
-        );
+        for method in ["getmempoolinfo", "getprioritisedtransactions"] {
+            assert_eq!(
+                received_requests.recv().await.expect("bitcoind request")["method"],
+                method
+            );
+        }
+        let batch = received_requests
+            .recv()
+            .await
+            .expect("prioritisetransaction batch");
+        let calls = batch.as_array().expect("the reset should be one batch");
+        assert_eq!(calls.len(), 4);
         let mut adjustments: HashMap<Txid, Vec<i64>> = HashMap::new();
-        for _ in 0..4 {
-            let request = received_requests
-                .recv()
-                .await
-                .expect("prioritisetransaction request");
+        for request in calls {
             assert_eq!(request["method"], "prioritisetransaction");
             assert_eq!(request["params"][1], 0);
             adjustments
@@ -834,13 +923,15 @@ mod tests {
                 .expect("a repeated reset should succeed"),
             0
         );
-        assert_eq!(
-            received_requests
-                .recv()
-                .await
-                .expect("second getprioritisedtransactions request")["method"],
-            "getprioritisedtransactions"
-        );
+        for method in ["getmempoolinfo", "getprioritisedtransactions"] {
+            assert_eq!(
+                received_requests
+                    .recv()
+                    .await
+                    .expect("second bitcoind request")["method"],
+                method
+            );
+        }
         assert!(received_requests.try_recv().is_err());
 
         server.abort();
@@ -882,10 +973,11 @@ mod tests {
                         "in_mempool": true
                     }),
                 );
+                // A declaration policy hold that mempool.dat brought back after a crash.
                 transactions.insert(
                     state.non_positive_txid.to_string(),
                     json!({
-                        "fee_delta": -25_000,
+                        "fee_delta": -2_100_000_000_000_000_i64 + 4,
                         "in_mempool": false
                     }),
                 );
@@ -964,6 +1056,29 @@ mod tests {
         }
     }
 
+    // A large boost from bitcoin-cli can hide the hold in the node total of a held transaction,
+    // so the store of its source keeps its own part.
+    #[tokio::test]
+    async fn reconciliation_does_not_copy_the_node_total_of_a_held_transaction() {
+        let _held = crate::declaration_policy::clear_for_tests().await;
+        let txid: Txid = "00000000000000000000000000000000000000000000000000000000000000b1"
+            .parse()
+            .expect("valid test txid");
+        crate::declaration_policy::record_hold(txid);
+        let manually_prioritized = crate::prioritized_transactions::TransactionStore::new();
+        let mempool_space_accelerated = crate::prioritized_transactions::TransactionStore::new();
+        manually_prioritized.record(txid, 7_000);
+        let node = PrioTx {
+            txid,
+            fee_delta: -2_100_000_000_000_000 + 7_000 + 1_500_000_000_000_000,
+            in_mempool: true,
+            modified_fee: None,
+        };
+
+        copy_node_fee_delta([&manually_prioritized, &mempool_space_accelerated], &node);
+        assert_eq!(manually_prioritized.get(&txid), Some(7_000));
+    }
+
     #[tokio::test]
     async fn reconciliation_removes_stale_cache_entries_and_submits_a_positive_missing_transaction()
     {
@@ -1025,17 +1140,16 @@ mod tests {
         )
         .await;
 
+        // The node total is the part of one source only when no other part is in it: no part of
+        // another source, and no hold.
         let manually_prioritized = manually_prioritized.snapshot();
         let mempool_space_accelerated = mempool_space_accelerated.snapshot();
-        assert_eq!(manually_prioritized.get(&txid), Some(&75_000));
+        assert_eq!(manually_prioritized.get(&txid), Some(&1));
         assert_eq!(manually_prioritized.get(&in_mempool_txid), Some(&50_000));
         assert!(!manually_prioritized.contains_key(&non_positive_txid));
         assert!(!manually_prioritized.contains_key(&stale_txid));
-        assert_eq!(mempool_space_accelerated.get(&txid), Some(&75_000));
-        assert_eq!(
-            mempool_space_accelerated.get(&non_positive_txid),
-            Some(&-25_000)
-        );
+        assert_eq!(mempool_space_accelerated.get(&txid), Some(&2));
+        assert_eq!(mempool_space_accelerated.get(&non_positive_txid), Some(&4));
         assert!(!mempool_space_accelerated.contains_key(&in_mempool_txid));
         assert!(!mempool_space_accelerated.contains_key(&stale_txid));
         assert_eq!(

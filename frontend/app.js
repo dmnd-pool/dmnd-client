@@ -12,36 +12,48 @@ const ROUTES = {
   "/dashboard/rsk": "RSK merge mining",
 };
 
-// Ranking criteria; keys are the backend policy names. `value` is null when a
-// template cannot be scored.
+// Declaration policies; keys are the backend policy names. Every policy except
+// the first holds transactions back in the node, so it needs the bitcoind RPC.
 const POLICIES = [
   {
     key: "highest_fees",
     label: "Highest fees",
-    copy: "The candidate that pays the most in fees.",
-    value: (template) => template.total_fees_sat,
+    copy: "Most fees. The Bitcoin Core default.",
   },
   {
-    key: "block_weight",
-    label: "Block weight",
-    copy: "The candidate that fills the most of a block.",
-    value: (template) => template.total_weight,
+    key: "no_inscriptions",
+    label: "No inscriptions",
+    copy: "No ordinals inscriptions.",
+  },
+  {
+    key: "no_data",
+    label: "No data",
+    copy: "No inscriptions, OP_RETURN or bare multisig.",
   },
 ];
 
-function policyCopy(key) {
-  return POLICIES.find((policy) => policy.key === key)?.copy || "";
-}
-
-// Ribbon sort options: arrival plus every policy criterion.
+// Ribbon sort options. `value` is null when a template cannot be scored.
 const TEMPLATE_SORTS = [
   {
     key: "received",
     label: "Arrival",
     value: (template) => template.received_at,
   },
-  ...POLICIES,
+  {
+    key: "highest_fees",
+    label: "Highest fees",
+    value: (template) => template.total_fees_sat,
+  },
+  {
+    key: "block_weight",
+    label: "Block weight",
+    value: (template) => template.total_weight,
+  },
 ];
+
+// A rule that leaves out transactions lowers the fees.
+const POLICY_TIMING_NOTE =
+  "All rules except 'Highest fees' can only apply to templates for the next block. Highest fees usually applies in the same block.";
 
 // In-memory only, since the page opened.
 const LOG_LIMIT = 100;
@@ -81,9 +93,7 @@ const state = {
   templatesErrorStatus: null,
   // How many candidates the backend keeps for one tip.
   templatesCandidateLimit: null,
-  // The chosen criterion, and which candidate it currently resolves to.
   policy: "highest_fees",
-  policyPick: null,
   // The declaration the pool has accepted.
   activeDeclaration: null,
   // The template whose modal is open.
@@ -453,6 +463,23 @@ function renderOverview() {
     ${statCard("bandwidth-card", "server", "Bandwidth", "—", "Pool connection", "", "Average pool traffic, both directions, since start.")}
     ${statCard("cpu-card", "cpu", "CPU Usage", "—", "System performance", "Memory: —")}
   </section>
+  <section class="card rule-card">
+    <div class="validation-title">${icon("sliders", 17)} Template rule</div>
+    <p class="auto-declare-pick" title="${escapeHtml(POLICY_TIMING_NOTE)}"><strong>Auto declare is on:</strong> the client declares every new template for you. A rule other than Highest fees starts at the next block. The first template of a block may not follow the rule.</p>
+    <!-- Patched in place, so that polling does not undo a click. -->
+    <form id="auto-declare-form" class="auto-declare" aria-label="Auto declare rule">
+      ${POLICIES.map(
+        (option) => `<label class="auto-declare-option">
+          <input type="radio" name="policy" value="${escapeHtml(option.key)}" />
+          <span class="auto-declare-copy">
+            <strong>${escapeHtml(option.label)}</strong>
+            <span>${escapeHtml(option.copy)}</span>
+          </span>
+        </label>`,
+      ).join("")}
+      <p class="auto-declare-pick" id="auto-declare-pick" hidden></p>
+    </form>
+  </section>
   <div class="block-row">
   <section class="card block-card">
     <div id="block-facts"></div>
@@ -460,10 +487,7 @@ function renderOverview() {
   <section class="card templates-card">
     <div class="validation-head">
       <div class="validation-title">${icon("layers", 17)} Block templates</div>
-      <div class="button-row" style="gap:.4rem">
-        <button class="btn small" type="button" id="auto-declare-open" data-action="open-auto-declare"></button>
-        <button class="btn small" type="button" data-action="refresh-templates">${icon("refresh", 15)} Refresh</button>
-      </div>
+      <button class="btn small" type="button" data-action="refresh-templates">${icon("refresh", 15)} Refresh</button>
     </div>
     <!-- Updated in place so the open select survives polling. -->
     <div class="tplx-controls">
@@ -1000,7 +1024,6 @@ const CLICK_ACTIONS = {
   "refresh-templates": () => loadTemplates(),
   "refresh-mining-activity": () => loadMiningActivity(),
   "open-prioritize": () => openPrioritizePanel(),
-  "open-auto-declare": () => openAutoDeclareModal(),
   "copy-modal-text": () => copyWithToast(state.modalCopyText),
   "toggle-sort-direction": () => {
     state.templateSort = {
@@ -1135,7 +1158,6 @@ async function fetchTemplates() {
     state.templates = payload?.templates || [];
     state.templatesCandidateLimit = payload?.candidate_limit ?? null;
     state.policy = payload?.policy ?? state.policy;
-    state.policyPick = payload?.policy_pick ?? null;
     state.activeDeclaration = payload?.active_declaration ?? null;
     state.templatesError = null;
     state.templatesErrorStatus = null;
@@ -1188,11 +1210,11 @@ function templateKind(template) {
   return template.future_template
     ? {
         label: "New block",
-        hint: "New block: Template provider built for the next block because the previous one was mined.",
+        hint: "The first template for this block.",
       }
     : {
-        label: "Higher fees",
-        hint: "Same tip: Template provider rebuilt because mempool fees rose past the set -sv2feedelta threshold.",
+        label: "Fee update",
+        hint: "sv2-tp made this template again because the fees went up.",
       };
 }
 
@@ -1211,24 +1233,13 @@ function renderTemplatesSection() {
   if (state.route !== "/dashboard/overview") return;
 
   const gated = !state.apiToken;
-  const controls = document.querySelector(".tplx-controls");
-  if (controls) controls.hidden = gated;
-  const declareButton = document.querySelector("#auto-declare-open");
-  if (declareButton) declareButton.hidden = gated;
+  for (const element of document.querySelectorAll(".tplx-controls, .rule-card"))
+    element.hidden = gated;
   if (gated) {
     renderTemplateCandidates();
     return;
   }
-
-  const policy = document.querySelector("#auto-declare-open");
-  if (policy) {
-    policy.innerHTML = `${icon("sliders", 15)} Auto declare: ${escapeHtml(criterionLabel(state.policy))}`;
-    policy.title = policyCopy(state.policy);
-  }
-
-  // Patch the open dialog rather than redrawing it.
-  const pick = document.querySelector("#auto-declare-pick");
-  if (pick) pick.innerHTML = autoDeclarePickHtml();
+  refreshPolicyChoice();
 
   const sort = document.querySelector("#template-sort");
   if (sort && sort.value !== state.templateSort.key)
@@ -1256,7 +1267,7 @@ function renderTemplateFilters() {
       "all",
       "All",
       state.templates.length,
-      "Every candidate held for this block.",
+      "All the templates for this block.",
     ],
     [
       "future",
@@ -1266,9 +1277,9 @@ function renderTemplateFilters() {
     ],
     [
       "rebuild",
-      "Higher fees",
+      "Fee update",
       state.templates.filter((template) => !template.future_template).length,
-      "Same tip: Template provider rebuilt because mempool fees rose past the set -sv2feedelta threshold.",
+      "sv2-tp made these templates again because the fees went up.",
     ],
   ];
 
@@ -1301,76 +1312,61 @@ async function saveDeclarationPolicy(policy) {
   const previous = state.policy;
   state.policy = policy;
   renderTemplatesSection();
-  refreshAutoDeclareModal();
   try {
-    const result = await envelopeRequest("/api/declaration-policy", {
+    await envelopeRequest("/api/declaration-policy", {
       method: "POST",
       headers: authHeaders(),
       body: JSON.stringify({ policy }),
     });
+    // A rule that leaves out transactions lowers the fees, so it shows from the next block.
     toast(
-      "Declaration criterion set",
-      `${criterionLabel(policy)}.`,
+      "Auto declare rule set",
+      `${criterionLabel(policy)}${policy === "highest_fees" ? "." : " starts at the next block."}`,
       "success",
-      3_500,
     );
     addLog(
       "DeclarationPolicy",
       "INFO",
-      `Declaration criterion set to "${policy}"`,
+      `Auto declare rule set to "${criterionLabel(policy)}"`,
     );
     await loadTemplates();
   } catch (error) {
     state.policy = previous;
     if (handleRejectedToken(error)) return;
-    toast("Could not change the criterion", error.message, "error");
+    toast("Could not change the rule", error.message, "error");
     renderTemplatesSection();
   }
-  refreshAutoDeclareModal();
 }
 
-function autoDeclarePickHtml() {
-  if (!known(state.policyPick)) {
-    return '<span class="muted">no candidate to pick from yet</span>';
-  }
-  return `${escapeHtml(criterionLabel(state.policy))} is <strong>#${formatNumber(state.policyPick)}</strong> right now`;
+// The node policies need the bitcoind RPC, as transaction prioritisation does.
+function nodePoliciesAvailable() {
+  return state.capabilities?.transaction_prioritization !== false;
 }
 
-function openAutoDeclareModal() {
-  openModal({
-    title: "Auto declare",
-    description:
-      "Which criterion to use when declaring automatically on each new template.",
-    size: "",
-    body: `<form id="auto-declare-form" class="auto-declare">
-      ${POLICIES.map(
-        (
-          option,
-        ) => `<label class="auto-declare-option ${state.policy === option.key ? "is-chosen" : ""}">
-          <input type="radio" name="policy" value="${escapeHtml(option.key)}" ${state.policy === option.key ? "checked" : ""} />
-          <span class="auto-declare-copy">
-            <strong>${escapeHtml(option.label)}</strong>
-            <span>${escapeHtml(option.copy)}</span>
-          </span>
-        </label>`,
-      ).join("")}
-      <p class="auto-declare-pick" id="auto-declare-pick">${autoDeclarePickHtml()}</p>
-    </form>`,
-  });
+// What the client needs before it can use the other rules; empty when it has it.
+function policySetupText() {
+  return nodePoliciesAvailable()
+    ? ""
+    : "Set RPC_URL, RPC_USER, RPC_PWD and API_TX_TOKEN on the client to use a rule other than Highest fees.";
 }
 
-// Patch the open dialog; rebuilding would steal focus mid-choice.
-function refreshAutoDeclareModal() {
-  const form = document.querySelector("#auto-declare-form");
-  if (!form) return;
-  form.querySelectorAll(".auto-declare-option").forEach((option) => {
+// Patch the choice in place; rebuilding it would lose a click in progress.
+function refreshPolicyChoice() {
+  const available = nodePoliciesAvailable();
+  document.querySelectorAll(".auto-declare-option").forEach((option) => {
     const input = option.querySelector("input");
-    const chosen = input.value === state.policy;
-    option.classList.toggle("is-chosen", chosen);
-    input.checked = chosen;
+    input.checked = input.value === state.policy;
+    input.disabled = !available && input.value !== "highest_fees";
+    option.classList.toggle("is-chosen", input.checked);
+    option.classList.toggle("is-disabled", input.disabled);
   });
-  const pick = form.querySelector("#auto-declare-pick");
-  if (pick) pick.innerHTML = autoDeclarePickHtml();
+  showPolicySetup(document.querySelector("#auto-declare-pick"));
+}
+
+function showPolicySetup(element) {
+  if (!element) return;
+  element.textContent = policySetupText();
+  element.hidden = !element.textContent;
 }
 
 // The candidate ribbon.
@@ -1447,24 +1443,24 @@ function renderBlockContext(current, declared, now) {
         : "unknown",
       fresh ? "is-up" : "",
       fresh
-        ? "The tip moved within the last half minute; these candidates are all for the new block."
-        : "Decoded from the coinbase prefix, as BIP34 requires.",
+        ? "A new block just arrived. All the templates here are for the new block."
+        : "The height of the block that your miners work on, from the coinbase.",
     ],
     [
       "Declared",
       declared ? `#${formatNumber(declared.template_id)}` : "nothing yet",
       declared ? "is-up" : "",
       declared
-        ? "The declaration the pool has accepted; shares are accounted against this set."
-        : "No transaction set of ours is being accounted against for this block yet.",
+        ? "The pool accepted this template."
+        : "The pool has not accepted a template for this block yet.",
     ],
     [
       "Workers hashing",
       current ? `#${formatNumber(current.template_id)}` : "—",
       inSync ? "" : "is-warn",
       inSync
-        ? "The accepted declaration and the newest template agree."
-        : "The newest template is already with the miners; its declaration is still settling.",
+        ? "Your miners work on the declared template."
+        : "Your miners already work on the newest template. The pool has not accepted it yet.",
     ],
     [
       "Fees gained",
@@ -1472,23 +1468,13 @@ function renderBlockContext(current, declared, now) {
         ? "—"
         : `${feeGain > 0 ? "+" : ""}${formatBtc(feeGain)} BTC`,
       feeGain !== null && feeGain > 0 ? "is-up" : "",
-      "Across every rebuild template has sent for this block.",
+      "How much more the newest template pays than the oldest template shown for this block.",
     ],
     [
       "Newest arrived",
       current ? relativeAge(Math.max(0, now - current.received_at)) : "—",
       "",
-      "Template provider send a new one if the fees rose past -sv2feedelta or the previous one was mined.",
-    ],
-    [
-      "Auto declare Criterion",
-      escapeHtml(criterionLabel(state.policy)),
-      "",
-      `${policyCopy(state.policy)}${
-        known(state.policyPick)
-          ? ` As it stands that is template ${state.policyPick}, which changes with every rebuild sv2-tp sends.`
-          : ""
-      }`,
+      "sv2-tp sends a new template when a new block arrives, or when the fees go up by -sv2feedelta.",
     ],
   ];
 
@@ -1957,6 +1943,7 @@ async function refreshTemplateModal() {
     description: `${kind.label} · ${template.height ? `block ${formatNumber(template.height)} · ` : ""}received ${relativeAge(age)} · ${kind.hint}`,
     size: "xlarge",
     body: `<div class="selection-summary-grid">
+        ${summaryMetric("Rule followed", known(template.followed_policy) ? escapeHtml(criterionLabel(template.followed_policy)) : "checking…")}
         ${summaryMetric("Transactions", formatNumber(template.tx_count))}
         ${summaryMetric("Total fees", template.total_fees_sat === null || template.total_fees_sat === undefined ? "unknown" : `${formatBtc(template.total_fees_sat)} BTC`)}
         ${summaryMetric("Block fill", `${((template.total_weight / MAX_BLOCK_WEIGHT) * 100).toFixed(1)}%`)}

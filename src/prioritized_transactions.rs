@@ -85,6 +85,14 @@ impl<T> TransactionStore<T> {
             .collect()
     }
 
+    /// Whether the store holds no transaction.
+    pub fn is_empty(&self) -> bool {
+        self.entries()
+            .lock()
+            .expect("transaction store mutex poisoned")
+            .is_empty()
+    }
+
     /// Removes all stored transactions.
     pub fn clear(&self) {
         self.entries()

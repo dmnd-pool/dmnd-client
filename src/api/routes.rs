@@ -68,6 +68,7 @@ fn template_payload(
         "priced_tx_count": priced_tx_count,
         "total_weight": snapshot.total_weight,
         "received_at": snapshot.received_at,
+        "followed_policy": snapshot.followed_policy.map(|policy| policy.as_str()),
         "prioritized_included": prioritized_included,
         "mempool_space_included": snapshot.transactions.iter()
             .filter(|tx| accelerated.contains(&tx.txid))
@@ -81,7 +82,7 @@ fn template_payload(
 
 #[derive(Debug, Deserialize)]
 pub struct DeclarationPolicyRequest {
-    /// One of `highest_fees`, `block_weight`.
+    /// One of `highest_fees`, `no_inscriptions`, `no_data`.
     pub policy: String,
 }
 
@@ -267,7 +268,7 @@ impl Api {
             return refusal;
         }
 
-        let policy = crate::block_templates::declaration_policy();
+        let policy = crate::declaration_policy::declaration_policy();
         let templates: Vec<serde_json::Value> = crate::block_templates::with_candidates(|held| {
             held.iter()
                 .map(|snapshot| template_payload(snapshot, false))
@@ -282,13 +283,11 @@ impl Api {
                 // The declaration the pool has accepted
                 "active_declaration": crate::block_templates::active_declaration(),
                 "policy": policy.as_str(),
-                // What the policy resolves to
-                "policy_pick": crate::block_templates::policy_pick(policy),
             })))),
         )
     }
 
-    /// Set which candidate gets auto-declared.
+    /// Set which transactions the node puts in its templates.
     pub async fn set_declaration_policy(
         State(state): State<AppState>,
         headers: HeaderMap,
@@ -298,7 +297,8 @@ impl Api {
             return refusal;
         }
 
-        let Some(policy) = crate::block_templates::DeclarationPolicy::parse(&request.policy) else {
+        let Some(policy) = crate::declaration_policy::DeclarationPolicy::parse(&request.policy)
+        else {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(APIResponse::error(Some(format!(
@@ -307,7 +307,16 @@ impl Api {
                 )))),
             );
         };
-        crate::block_templates::set_declaration_policy(policy);
+        if policy.changes_node() && state.prioritizing_txs.is_none() {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(APIResponse::error(Some(format!(
+                    "declaration policy {:?} needs RPC_URL, RPC_USER, RPC_PWD and API_TX_TOKEN",
+                    request.policy
+                )))),
+            );
+        }
+        crate::declaration_policy::set_declaration_policy(policy);
         info!(policy = policy.as_str(), "declaration policy changed");
         (
             StatusCode::OK,
@@ -377,6 +386,19 @@ impl Api {
         }
 
         let _prioritized_transactions_guard = PRIORITIZED_TRANSACTIONS_POLL_LOCK.lock().await;
+        let Some(total_fee_delta) = crate::prioritized_transactions::PRIORITIZED_TRANSACTIONS
+            .get(&txid)
+            .unwrap_or(0)
+            .checked_add(fee_delta)
+            .filter(|total| crate::declaration_policy::fits_beside_a_hold(*total))
+        else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(APIResponse::<String>::error(Some(format!(
+                    "fee delta {fee_delta} makes the total fee delta of {txid} too large"
+                )))),
+            );
+        };
         if crate::prioritized_transactions::BAD_TRANSACTIONS
             .get(&txid)
             .is_some()
@@ -396,12 +418,10 @@ impl Api {
             .await
         {
             Ok(()) => {
-                let current_fee_delta = crate::prioritized_transactions::PRIORITIZED_TRANSACTIONS
-                    .get(&txid)
-                    .unwrap_or(0);
-                let fee_delta = current_fee_delta + fee_delta;
-                crate::prioritized_transactions::PRIORITIZED_TRANSACTIONS.record(txid, fee_delta);
+                crate::prioritized_transactions::PRIORITIZED_TRANSACTIONS
+                    .record(txid, total_fee_delta);
                 crate::api::set_node_prioritized_view(None);
+                crate::declaration_policy::wake();
                 info!("transaction prioritized in bitcoind: {txid}");
                 (
                     StatusCode::OK,
@@ -489,6 +509,7 @@ impl Api {
             store.remove(txid);
         }
         crate::api::set_node_prioritized_view(None);
+        crate::declaration_policy::wake();
 
         Ok(())
     }
@@ -556,6 +577,7 @@ impl Api {
 struct CategorizedPrioritizedTransactions {
     mempool_space: BTreeMap<String, PrioTx>,
     manually_prioritized: BTreeMap<String, PrioTx>,
+    declaration_policy: BTreeMap<String, PrioTx>,
     unknown: BTreeMap<String, PrioTx>,
 }
 
@@ -567,6 +589,7 @@ fn categorize_prioritized_transactions(
     let mut categorized = CategorizedPrioritizedTransactions {
         mempool_space: BTreeMap::new(),
         manually_prioritized: BTreeMap::new(),
+        declaration_policy: BTreeMap::new(),
         unknown: BTreeMap::new(),
     };
 
@@ -575,6 +598,8 @@ fn categorize_prioritized_transactions(
             &mut categorized.mempool_space
         } else if manually_prioritized_txids.contains(&txid) {
             &mut categorized.manually_prioritized
+        } else if crate::declaration_policy::is_held_back(&txid) {
+            &mut categorized.declaration_policy
         } else {
             &mut categorized.unknown
         };
@@ -882,6 +907,85 @@ async fn successful_prioritization_records_the_applied_fee_delta() {
     server.abort();
 }
 
+// A total fee delta that overflows, or that could hide a declaration policy hold, is refused
+// before bitcoind sees it.
+#[tokio::test]
+async fn prioritization_checks_the_range_of_the_total_fee_delta() {
+    use axum::extract::{Path, State};
+    use axum::response::IntoResponse;
+    use axum::{routing::post, Json, Router};
+    use serde_json::{json, Value};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::mpsc;
+
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    async fn mock_bitcoind(Json(_body): Json<Value>) -> Json<Value> {
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        Json(json!({ "result": true, "error": null, "id": "dmnd-client" }))
+    }
+
+    let txid = "00000000000000000000000000000000000000000000000000000000000000f1"
+        .parse()
+        .expect("valid test txid");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("test server should bind");
+    let addr = listener.local_addr().expect("test server local addr");
+    let app = Router::new().route("/bitcoin", post(mock_bitcoind));
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("test server should run");
+    });
+
+    let auth_pub_k = crate::AUTH_PUB_KEY.parse().expect("Invalid public key");
+    let router = crate::router::Router::new(vec![], auth_pub_k, None, None);
+    let (handoff_tx, _handoff_rx) = mpsc::channel(1);
+    let state = AppState {
+        router,
+        stats_sender: crate::api::stats::StatsSender::new(),
+        downstream_handoff: handoff_tx,
+        api_tx_token: Some("api-token".to_string()),
+        prioritizing_txs: Some(super::PrioritizingTxs {
+            rpc: std::sync::Arc::new(crate::api::bitcoin_rpc::BitcoindRpc::new(
+                format!("http://{addr}/bitcoin"),
+                "user".to_string(),
+                "password".to_string(),
+            )),
+        }),
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(AUTHORIZATION, "Bearer api-token".parse().unwrap());
+
+    // 11 million BTC: more than half of the declaration policy hold.
+    for (recorded, fee_delta, status, stored) in [
+        (i64::MAX, 1, StatusCode::BAD_REQUEST, i64::MAX),
+        (0, 1_100_000_000_000_000, StatusCode::BAD_REQUEST, 0),
+    ] {
+        crate::prioritized_transactions::PRIORITIZED_TRANSACTIONS.record(txid, recorded);
+        let response = Api::prioritize_transaction(
+            State(state.clone()),
+            headers.clone(),
+            Path((txid, fee_delta)),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), status, "fee delta {fee_delta}");
+        assert_eq!(
+            crate::prioritized_transactions::PRIORITIZED_TRANSACTIONS.get(&txid),
+            Some(stored)
+        );
+    }
+    assert_eq!(
+        CALLS.load(Ordering::Relaxed),
+        0,
+        "bitcoind must not see a refused request"
+    );
+    crate::prioritized_transactions::PRIORITIZED_TRANSACTIONS.remove(&txid);
+    server.abort();
+}
+
 #[tokio::test]
 async fn successful_restore_reverses_and_removes_all_cached_fee_deltas() {
     use axum::extract::{Path, State};
@@ -1036,6 +1140,10 @@ async fn get_prioritized_transactions_returns_categorized_bitcoind_snapshot() {
                         "fee_delta": -300_000,
                         "in_mempool": true,
                         "modified_fee": 30_000
+                    },
+                    "00000000000000000000000000000000000000000000000000000000000000a4": {
+                        "fee_delta": -2_100_000_000_000_000_i64,
+                        "in_mempool": true
                     }
                 },
                 "error": null,
@@ -1054,6 +1162,11 @@ async fn get_prioritized_transactions_returns_categorized_bitcoind_snapshot() {
     let unknown_txid: Txid = "00000000000000000000000000000000000000000000000000000000000000a3"
         .parse()
         .expect("valid test txid");
+    let held_back_txid: Txid = "00000000000000000000000000000000000000000000000000000000000000a4"
+        .parse()
+        .expect("valid test txid");
+    let _held = crate::declaration_policy::clear_for_tests().await;
+    crate::declaration_policy::record_hold(held_back_txid);
 
     crate::prioritized_transactions::PRIORITIZED_TRANSACTIONS.remove(&manual_txid);
     crate::prioritized_transactions::MEMPOOL_DOT_SPACE_ACCELERATED.remove(&mempool_space_txid);
@@ -1119,6 +1232,12 @@ async fn get_prioritized_transactions_returns_categorized_bitcoind_snapshot() {
                     "fee_delta": 100_000,
                     "in_mempool": true,
                     "modified_fee": 110_000
+                }
+            },
+            "declaration_policy": {
+                held_back_txid.to_string(): {
+                    "fee_delta": -2_100_000_000_000_000_i64,
+                    "in_mempool": true
                 }
             },
             "unknown": {
@@ -1243,7 +1362,7 @@ async fn job_declaration_routes_require_the_bearer_token() {
                 State(state),
                 headers,
                 Json(DeclarationPolicyRequest {
-                    policy: "block_weight".to_string(),
+                    policy: "highest_fees".to_string(),
                 }),
             )
             .await
@@ -1283,7 +1402,7 @@ async fn job_declaration_routes_are_disabled_without_the_api_tx_token() {
             State(state),
             headers,
             Json(DeclarationPolicyRequest {
-                policy: "block_weight".to_string(),
+                policy: "highest_fees".to_string(),
             }),
         )
         .await
@@ -1291,6 +1410,35 @@ async fn job_declaration_routes_are_disabled_without_the_api_tx_token() {
         .status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
+}
+
+// Without the bitcoind RPC the client cannot change the node, so it refuses every policy except
+// the node's own choice.
+#[tokio::test]
+async fn node_policies_need_the_bitcoind_rpc() {
+    use axum::extract::State;
+    use axum::response::IntoResponse;
+
+    let mut state = declaration_test_state(Some("api-token"));
+    state.prioritizing_txs = None;
+    for (policy, expected) in [
+        ("no_inscriptions", StatusCode::SERVICE_UNAVAILABLE),
+        ("no_data", StatusCode::SERVICE_UNAVAILABLE),
+        ("oldest_first", StatusCode::BAD_REQUEST),
+        ("block_weight", StatusCode::BAD_REQUEST),
+        ("highest_fees", StatusCode::OK),
+    ] {
+        let response = Api::set_declaration_policy(
+            State(state.clone()),
+            bearer("api-token"),
+            Json(DeclarationPolicyRequest {
+                policy: policy.to_string(),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), expected, "policy {policy}");
+    }
 }
 
 // The matching token gets through with no bitcoind RPC configured, and a
@@ -1315,7 +1463,7 @@ async fn the_configured_token_reaches_the_job_declaration_routes() {
             State(state.clone()),
             headers.clone(),
             Json(DeclarationPolicyRequest {
-                policy: "block_weight".to_string(),
+                policy: "highest_fees".to_string(),
             }),
         )
         .await
