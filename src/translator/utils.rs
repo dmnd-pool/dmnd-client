@@ -35,8 +35,6 @@ lazy_static! {
     pub static ref IS_RATE_LIMITED: AtomicBool = AtomicBool::new(false);
     static ref LAST_UPSTREAM_RATE_LIMIT_RETARGET: Arc<Mutex<Option<tokio::time::Instant>>> =
         Arc::new(Mutex::new(None));
-    static ref SHARE_COUNTS: Arc<Mutex<std::collections::HashMap<u32, (u32, tokio::time::Instant)>>> =
-        Arc::new(Mutex::new(std::collections::HashMap::new()));
 }
 
 fn prune_expired_share_timestamps(
@@ -282,51 +280,6 @@ pub fn get_hash(
     // Calculate the block hash
     let block_hash: [u8; 32] = header.block_hash().to_raw_hash().to_byte_array();
     block_hash
-}
-
-// Update share count for each miner
-pub fn update_share_count(connection_id: u32) {
-    SHARE_COUNTS
-        .safe_lock(|share_counts| {
-            let now = tokio::time::Instant::now();
-            if let Some((count, last_update)) = share_counts.get_mut(&connection_id) {
-                if now.duration_since(*last_update) < std::time::Duration::from_secs(60) {
-                    *count += 1;
-                } else {
-                    *count = 1;
-                    *last_update = now;
-                }
-            } else {
-                share_counts.insert(connection_id, (1, now));
-            }
-        })
-        .unwrap_or_else(|_| {
-            error!("Failed to lock SHARE_COUNTS");
-            ProxyState::update_downstream_state(DownstreamType::TranslatorDownstream)
-        });
-}
-
-// Get share count for the last 60 secs
-pub fn get_share_count(connection_id: u32) -> f32 {
-    let now = tokio::time::Instant::now();
-    let share_counts = SHARE_COUNTS
-        .safe_lock(|share_counts| {
-            if let Some((count, last_update)) = share_counts.get(&connection_id) {
-                if now.duration_since(*last_update) < tokio::time::Duration::from_secs(60) {
-                    *count as f32 // Shares per minute
-                } else {
-                    0.0 // More than 60 seconds since the last share, so return 0.
-                }
-            } else {
-                0.0
-            }
-        })
-        .unwrap_or_else(|_| {
-            error!("Failed to lock SHARE_COUNTS");
-            ProxyState::update_downstream_state(DownstreamType::TranslatorDownstream);
-            0.0
-        });
-    share_counts
 }
 
 // /// currently the pool only supports 16 bytes exactly for its channels

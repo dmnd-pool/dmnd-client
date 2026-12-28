@@ -731,8 +731,6 @@ impl Downstream {
 
         let job_id = job_id_as_number as i64;
         let nonce = request.nonce.0 as i64;
-        let connection_id = self_.safe_lock(|s| s.connection_id)?;
-        crate::translator::utils::update_share_count(connection_id);
 
         let (job, extranonce1, version_rolling_mask) = self_.safe_lock(|s| {
             (
