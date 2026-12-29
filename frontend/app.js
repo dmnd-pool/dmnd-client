@@ -211,6 +211,31 @@ function formatBytes(value) {
   return `${(bytes / 1024 ** index).toFixed(index === 0 ? 0 : 1)} ${units[index]}`;
 }
 
+function formatHashrate(value) {
+  const rate = Number(value);
+  if (!Number.isFinite(rate) || rate < 0) return "N/A";
+  if (rate === 0) return "0 H/s";
+  const units = ["H/s", "kH/s", "MH/s", "GH/s", "TH/s", "PH/s", "EH/s"];
+  const index = Math.min(
+    Math.max(Math.floor(Math.log10(rate) / 3), 0),
+    units.length - 1,
+  );
+  const scaled = rate / 1000 ** index;
+  const maxDecimals = index === 0 && (scaled >= 100 || Number.isInteger(scaled)) ? 0 : 2;
+  return `${formatNumber(scaled, maxDecimals)} ${units[index]}`;
+}
+
+function formatRejectedShares(acceptedValue, rejectedValue) {
+  const rejected = Number(rejectedValue ?? 0);
+  if (!Number.isFinite(rejected) || rejected < 0) return "N/A";
+  const formatted = formatNumber(rejected);
+  const accepted = Number(acceptedValue ?? 0);
+  const total = Number.isFinite(accepted) && accepted >= 0 ? accepted + rejected : rejected;
+  if (rejected === 0 || total <= 0) return formatted;
+  const pct = ((rejected / total) * 100).toFixed(1);
+  return `${formatted} (${pct}%)`;
+}
+
 function shortHash(value, front = 8, back = 8) {
   const text = String(value || "");
   return text.length > front + back + 3
@@ -966,11 +991,18 @@ function renderMiners() {
   }
 
   root.innerHTML = `<div class="table-shell miners-scroll"><table class="pz-table"><thead><tr>
-      <th>Miner</th><th class="right">Difficulty</th>
+      <th>Miner</th>
+      <th class="right">Hashrate</th>
+      <th class="right">Accepted</th>
+      <th class="right">Rejected</th>
+      <th class="right">Difficulty</th>
     </tr></thead><tbody>${miners
       .map(
         ([id, miner]) => `<tr>
         <td>${escapeHtml(miner.device_name || `Miner ${id}`)}</td>
+        <td class="right">${formatHashrate(miner.hashrate)}</td>
+        <td class="right">${formatNumber(miner.accepted_shares ?? 0)}</td>
+        <td class="right">${formatRejectedShares(miner.accepted_shares, miner.rejected_shares)}</td>
         <td class="right">${formatNumber(miner.current_difficulty, 2)}</td>
       </tr>`,
       )
