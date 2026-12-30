@@ -79,4 +79,17 @@ mod tests {
 
         assert!(Asset::get(&missing).is_none());
     }
+
+    #[test]
+    fn open_template_dialog_tracks_block_changes() {
+        let result = std::process::Command::new("node")
+            .arg("src/dashboard/template_modal.mjs")
+            .output()
+            .expect("The dashboard test requires Node.js");
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
 }

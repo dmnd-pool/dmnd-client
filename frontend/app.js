@@ -96,8 +96,8 @@ const state = {
   policy: "highest_fees",
   // The declaration the pool has accepted.
   activeDeclaration: null,
-  // The template whose modal is open.
-  openTemplateId: null,
+  // Keep the snapshot while the dialog is open, even after the node drops it.
+  templateModal: null,
   // How the candidate ribbon is ordered, and which kinds of candidate it shows.
   templateSort: { key: "received", direction: "desc" },
   templateFilter: "all",
@@ -392,7 +392,7 @@ function openModal({ title, description = "", body = "", size = "large" }) {
 function closeModal() {
   const root = document.querySelector("#modal-root");
   if (root) root.innerHTML = "";
-  state.openTemplateId = null;
+  state.templateModal = null;
 }
 
 async function copyText(text) {
@@ -1172,6 +1172,7 @@ async function fetchTemplates() {
   }
   state.templatesLoaded = true;
   renderTemplatesSection();
+  updateTemplateModal();
   if (document.querySelector("#accelerations-content")) renderMiningActivity();
 }
 
@@ -1891,20 +1892,36 @@ async function prioritizeTransaction(txid, feeDelta) {
 // One template's transactions
 // ---------------------------------------------------------------------------
 
+function templateDescription(template) {
+  const kind = templateKind(template);
+  const age = Math.max(0, Math.floor(Date.now() / 1000) - template.received_at);
+  return `${kind.label} · ${template.height ? `block ${formatNumber(template.height)} · ` : ""}received ${relativeAge(age)} · ${kind.hint}`;
+}
+
+function updateTemplateModal() {
+  const template = state.templateModal?.template;
+  if (!template) return;
+
+  const description = document.querySelector("#modal-root .modal-description");
+  description.textContent = templateDescription(template);
+  // A failed poll gives no information about the status of the template.
+  if (state.templatesError) return;
+  const isLive = state.templates.some(
+    (candidate) => candidate.template_id === template.template_id,
+  );
+  const isInForce = state.activeDeclaration === template.template_id;
+  document.querySelector("#template-stale").hidden = isInForce || isLive;
+}
+
 async function openTemplateTransactions(templateId) {
-  state.openTemplateId = templateId;
+  const modal = { template: null };
+  state.templateModal = modal;
   openModal({
     title: `Template ${templateId}`,
     description: "Transactions in this template, as sv2-tp sent them",
     size: "xlarge",
     body: '<div class="empty-cell" style="display:grid;place-items:center">Loading transactions…</div>',
   });
-  await refreshTemplateModal();
-}
-
-async function refreshTemplateModal() {
-  const templateId = state.openTemplateId;
-  if (templateId === null) return;
   let template;
   try {
     template = await envelopeRequest(
@@ -1913,7 +1930,7 @@ async function refreshTemplateModal() {
     );
   } catch (error) {
     // Closed or switched while in flight.
-    if (state.openTemplateId !== templateId) return;
+    if (state.templateModal !== modal) return;
     if (handleRejectedToken(error)) return;
     openModal({
       title: `Template ${templateId}`,
@@ -1924,25 +1941,18 @@ async function refreshTemplateModal() {
     return;
   }
   // Closed or switched while in flight.
-  if (state.openTemplateId !== templateId) return;
-
-  const kind = templateKind(template);
-  const age = Math.max(0, Math.floor(Date.now() / 1000) - template.received_at);
-  // Still a candidate for the current tip, and so still declarable.
-  const isLive = state.templates.some(
-    (candidate) => candidate.template_id === template.template_id,
-  );
-  // Accepted by the pool, not merely declared earlier.
-  const isInForce = state.activeDeclaration === template.template_id;
+  if (state.templateModal !== modal) return;
+  modal.template = template;
 
   state.modalCopyText = (template.transactions || [])
     .map((transaction) => transaction.txid)
     .join("\n");
   openModal({
     title: `Template ${template.template_id}`,
-    description: `${kind.label} · ${template.height ? `block ${formatNumber(template.height)} · ` : ""}received ${relativeAge(age)} · ${kind.hint}`,
+    description: "Transactions in this template",
     size: "xlarge",
-    body: `<div class="selection-summary-grid">
+    body: `<p id="template-stale" class="validation-copy" role="status" hidden>${icon("info", 14)} The tip has moved since this template arrived, so it can no longer be mined and is no longer a candidate.</p>
+      <div class="selection-summary-grid">
         ${summaryMetric("Rule followed", known(template.followed_policy) ? escapeHtml(criterionLabel(template.followed_policy)) : "checking…")}
         ${summaryMetric("Transactions", formatNumber(template.tx_count))}
         ${summaryMetric("Total fees", template.total_fees_sat === null || template.total_fees_sat === undefined ? "unknown" : `${formatBtc(template.total_fees_sat)} BTC`)}
@@ -1963,13 +1973,9 @@ async function refreshTemplateModal() {
           <button class="btn small" type="button" data-export-template="${escapeHtml(String(template.template_id))}">${icon("download", 14)} Export CSV</button>
         </div>
       </div>
-      ${templateTransactionsTable(template)}
-      ${
-        isInForce || isLive
-          ? ``
-          : `<p class="validation-copy">${icon("info", 14)} The tip has moved since this template arrived, so it can no longer be mined and is no longer a candidate.</p>`
-      }`,
+      ${templateTransactionsTable(template)}`,
   });
+  updateTemplateModal();
 
   const exportButton = document.querySelector("[data-export-template]");
   if (exportButton) {
