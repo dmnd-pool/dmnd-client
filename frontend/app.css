@@ -677,7 +677,7 @@ svg {
 }
 @media (max-width: 900px) {
   .bottom-row {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -963,6 +963,12 @@ svg {
     grid-template-columns: 1fr;
   }
 
+  .logs-card .validation-head,
+  .logs-card .button-row,
+  #template-filters {
+    flex-wrap: wrap;
+  }
+
   .log-row {
     grid-template-columns: 1fr;
     gap: 0.2rem;
@@ -1219,7 +1225,7 @@ svg {
 
 @media (max-width: 900px) {
   .block-row {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 .tplx-fact-value.is-warn {

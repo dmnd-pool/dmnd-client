@@ -1,0 +1,86 @@
+<!doctype html>
+<meta charset="utf-8" />
+<body>
+  <template id="dashboard">
+    <link rel="stylesheet" href="../../frontend/app.css" />
+    <div id="app"></div>
+    <div id="modal-root"></div>
+    <script>
+      // Keep startup pending so the test controls each refresh.
+      history.replaceState = () => {};
+      window.fetch = () => new Promise(() => {});
+    </script>
+    <script src="../../frontend/app.js"></script>
+    <script>
+      state.apiToken = "sample";
+      state.templatesLoaded = true;
+      state.templates = [3, 2, 1].map((id) => ({
+        template_id: id,
+        received_at: id,
+        future_template: id === 1,
+        total_weight: 1000,
+        tx_count: 2,
+      }));
+      renderShell();
+
+      const ribbon = () => document.querySelector(".tplx-ribbon");
+      const page = document.querySelector(".page-scroll");
+      const refresh = document.querySelector('[data-action="refresh-templates"]');
+      const errors = [];
+      if (
+        page.scrollWidth > page.clientWidth ||
+        refresh.getBoundingClientRect().right > innerWidth
+      )
+        errors.push("The template controls extend past the page");
+
+      ribbon().lastElementChild.focus();
+      ribbon().scrollLeft = 40;
+      const position = ribbon().scrollLeft;
+      if (!position) errors.push("The list cannot scroll");
+
+      renderTemplatesSection();
+      if (ribbon().scrollLeft !== position) errors.push("The list lost its position");
+      if (document.activeElement.dataset.templateOpen !== "1")
+        errors.push("Template 1 lost focus");
+
+      state.activeDeclaration = 1;
+      renderTemplatesSection();
+      if (!ribbon().lastElementChild.classList.contains("is-declared"))
+        errors.push("The declaration did not update");
+
+      document.activeElement.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+      );
+      if (state.openTemplateId !== 1) errors.push("Enter did not open template 1");
+
+      closeModal();
+      state.templateSort.direction = "asc";
+      renderTemplatesSection();
+      if (document.activeElement !== ribbon().firstElementChild)
+        errors.push("Focus did not follow template 1 after sorting");
+
+      refresh.focus();
+      state.templates.pop();
+      renderTemplatesSection();
+      if (document.activeElement !== refresh)
+        errors.push("The list took focus from Refresh");
+      document.body.textContent = errors.length
+        ? `Failed at ${innerWidth}px. ${errors.join(", ")}`
+        : `passed at ${innerWidth}px`;
+    </script>
+  </template>
+  <script>
+    // Chrome can enforce a minimum window width. Frames use the requested width.
+    for (const width of [960, 390]) {
+      const frame = document.createElement("iframe");
+      frame.width = width;
+      frame.height = 900;
+      frame.srcdoc = "<!doctype html>" + document.querySelector("#dashboard").innerHTML;
+      frame.onload = () => {
+        const result = frame.contentDocument.body.textContent.trim();
+        frame.replaceWith(result + "\n");
+      };
+      document.body.append(frame);
+    }
+  </script>
+</body>

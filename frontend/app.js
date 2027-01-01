@@ -1410,11 +1410,35 @@ function renderTemplateCandidates() {
   const sort = activeSort();
   const shown = sortedTemplates(sort);
 
-  root.innerHTML = shown.length
-    ? `<div class="tplx-ribbon">${shown
-        .map((template) => renderPaper(template, { declared, sort, now }))
-        .join("")}</div>`
-    : `<div class="tplx-empty">No candidate matches this filter.</div>`;
+  if (!shown.length) {
+    root.innerHTML = `<div class="tplx-empty">No candidate matches this filter.</div>`;
+    return;
+  }
+
+  const cards = templateCards(root, shown);
+  const context = { declared, sort, now };
+  shown.forEach((template, index) => updatePaper(cards[index], template, context));
+}
+
+// Keep the scroll container and focusable cards in place while polling.
+function templateCards(root, shown) {
+  const cards = root.querySelectorAll("[data-template-open]");
+  const sameOrder =
+    cards.length === shown.length &&
+    shown.every(
+      (template, index) =>
+        cards[index].dataset.templateOpen === String(template.template_id),
+    );
+  if (sameOrder) return cards;
+
+  const focusedId = root.contains(document.activeElement)
+    ? document.activeElement.dataset.templateOpen
+    : null;
+  root.innerHTML = `<div class="tplx-ribbon">${shown.map(renderPaper).join("")}</div>`;
+  const next = root.querySelectorAll("[data-template-open]");
+  if (known(focusedId))
+    [...next].find((card) => card.dataset.templateOpen === focusedId)?.focus();
+  return next;
 }
 
 // Block facts. Workers hash the newest template while its declaration settles, so
@@ -1517,7 +1541,16 @@ function scrollFrame() {
 }
 
 // One template, drawn as a scroll.
-function renderPaper(template, { declared, sort, now }) {
+function renderPaper(template) {
+  const id = escapeHtml(template.template_id);
+  return `<article class="scroll" data-template-open="${id}"
+      tabindex="0" role="button" aria-label="Show the transactions in template ${id}">
+    ${scrollFrame()}
+    <div class="scroll-content"></div>
+  </article>`;
+}
+
+function updatePaper(card, template, { declared, sort, now }) {
   const isDeclared = declared?.template_id === template.template_id;
   const kind = templateKind(template);
   const fill = Math.min(100, (template.total_weight / MAX_BLOCK_WEIGHT) * 100);
@@ -1540,12 +1573,9 @@ function renderPaper(template, { declared, sort, now }) {
     ["tx_count", formatNumber(template.tx_count), "transactions"],
   ];
 
-  return `<article class="scroll ${isDeclared ? "is-declared" : ""}"
-      data-template-open="${escapeHtml(template.template_id)}"
-      tabindex="0" role="button" aria-label="Show the transactions in template ${escapeHtml(template.template_id)}"
-      title="${escapeHtml(kind.hint)} ${formatNumber(template.tx_count)} transactions, ${formatNumber(template.total_weight)} WU.">
-    ${scrollFrame()}
-    <div class="scroll-content">
+  card.classList.toggle("is-declared", isDeclared);
+  card.title = `${kind.hint} ${formatNumber(template.tx_count)} transactions, ${formatNumber(template.total_weight)} WU.`;
+  card.querySelector(".scroll-content").innerHTML = `
       <div class="p3-head">
         <span class="p3-id">#${formatNumber(template.template_id)}${templateMark(template, declared)}</span>
         <span class="p3-kind ${template.future_template ? "is-block" : ""}">${escapeHtml(kind.label)}</span>
@@ -1577,9 +1607,7 @@ function renderPaper(template, { declared, sort, now }) {
         <span>${escapeHtml(relativeAge(age))}</span>
         ${isDeclared ? `<span class="tplx-in-force">${icon("check", 11)} declared</span>` : ""}
       </div>
-      ${isDeclared ? '<span class="scroll-stamp">declared</span>' : ""}
-    </div>
-  </article>`;
+      ${isDeclared ? '<span class="scroll-stamp">declared</span>' : ""}`;
 }
 
 function templateMark(template, declared) {
