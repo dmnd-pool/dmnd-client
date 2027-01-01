@@ -9,7 +9,7 @@
   --card-foreground: #262626;
   --popover: #f5f5f5;
   --muted: #f5f5f5;
-  --muted-foreground: #737373;
+  --muted-foreground: #636363;
   --placeholder: #a3a3a3;
   --accent: #e5e5e5;
   --accent-foreground: #262626;
@@ -24,9 +24,9 @@
   --destructive: #ef4444;
   --destructive-strong: #b91c1c;
   --success: #22c55e;
-  --positive: #16a34a;
+  --positive: #166534;
   --warning: #eab308;
-  --warning-text: #ca8a04;
+  --warning-text: #854d0e;
   --info: #3b82f6;
   --sidebar: #fafafa;
   --sidebar-accent: #e5e5e5;
@@ -70,7 +70,7 @@
   --success: #22c55e;
   --positive: #22c55e;
   --warning: #eab308;
-  --warning-text: #ca8a04;
+  --warning-text: #eab308;
   --info: #3b82f6;
   --sidebar: #171717;
   --sidebar-accent: #262626;
@@ -721,7 +721,7 @@ svg {
 }
 
 .log-level-warning {
-  color: var(--warning);
+  color: var(--warning-text);
 }
 
 .log-level-info {
@@ -1223,7 +1223,7 @@ svg {
   }
 }
 .tplx-fact-value.is-warn {
-  color: var(--warning);
+  color: var(--warning-text);
 }
 .tplx-fact-value.is-up {
   color: var(--positive);
