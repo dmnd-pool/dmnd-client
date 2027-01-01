@@ -1458,7 +1458,9 @@ function renderBlockContext(current, declared, now) {
       "Workers hashing",
       current ? `#${formatNumber(current.template_id)}` : "—",
       inSync ? "" : "is-warn",
-      inSync
+      !current || !declared
+        ? "The template that your miners work on."
+        : inSync
         ? "Your miners work on the declared template."
         : "Your miners already work on the newest template. The pool has not accepted it yet.",
     ],
@@ -1486,9 +1488,10 @@ function renderBlockContext(current, declared, now) {
           value,
           valueClass,
           hint,
-        ]) => `<span class="tplx-fact" title="${escapeHtml(hint)}">
+        ]) => `<span class="tplx-fact">
           <span class="tplx-fact-label">${escapeHtml(label)}</span>
           <span class="tplx-fact-value ${valueClass}">${value}</span>
+          <span class="tplx-fact-hint">${escapeHtml(hint)}</span>
         </span>`,
       )
       .join("")}
