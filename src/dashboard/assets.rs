@@ -79,4 +79,34 @@ mod tests {
 
         assert!(Asset::get(&missing).is_none());
     }
+
+    #[test]
+    #[ignore = "requires Chrome or Chromium"]
+    fn template_refresh_preserves_focus_and_scroll() {
+        let chrome = std::env::var_os("CHROME_BIN").unwrap_or_else(|| "google-chrome".into());
+        let fixture = concat!(
+            "file://",
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/dashboard/template_refresh.html"
+        );
+        let profile = tempfile::tempdir().unwrap();
+        let result = std::process::Command::new(&chrome)
+            .args([
+                "--headless",
+                "--disable-background-networking",
+                "--dump-dom",
+            ])
+            .arg(format!("--user-data-dir={}", profile.path().display()))
+            .arg(fixture)
+            .output()
+            .unwrap();
+        let html = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success()
+                && html.contains("passed at 960px")
+                && html.contains("passed at 390px"),
+            "{html} {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
 }
