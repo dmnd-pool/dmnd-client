@@ -1690,7 +1690,7 @@ function tokenMissingOnProxyHtml(
 function tokenPromptHtml() {
   if (state.capabilities?.templates === false) return tokenMissingOnProxyHtml();
   return `<div class="tplx-gate">
-    <p class="tplx-gate-lead">Please provide the dmnd client's <code>API_TX_TOKEN</code> to see the block templates.</p>
+    <p class="tplx-gate-lead">Enter your API token to see the block templates.</p>
     ${tokenFormHtml()}
   </div>`;
 }
@@ -1699,7 +1699,11 @@ function tokenFormHtml() {
   return `<form id="token-panel-form" class="panel-form">
       ${state.tokenNotice ? `<p class="panel-error">${escapeHtml(state.tokenNotice)}</p>` : ""}
       <label class="panel-field">
-        <input class="panel-input" type="password" name="token" placeholder="API_TX_TOKEN" autocomplete="off" required />
+        <span class="panel-label">API token</span>
+        <input class="panel-input" type="password" name="token" autocomplete="off" aria-describedby="token-help" required />
+        <span class="panel-hint" id="token-help">This is the <code>API_TX_TOKEN</code> value that you set for the client. Look for <code>api_tx_token</code> in
+          <code>config.toml</code>, or for <code>API_TX_TOKEN</code> or <code>--api-tx-token</code> in the command that starts the client.
+          It is not the DMND token from your registration email.</span>
       </label>
       <p class="panel-error" id="token-panel-error" hidden></p>
       <div class="panel-form-actions">
